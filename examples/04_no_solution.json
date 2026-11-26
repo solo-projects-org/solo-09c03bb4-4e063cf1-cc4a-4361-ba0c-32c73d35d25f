@@ -1,0 +1,9 @@
+{
+  "runner_id": "runner-004",
+  "start_time_ms": 0,
+  "total_laps": 3,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 30000],
+  "manual_times": {"2": 25000}
+}

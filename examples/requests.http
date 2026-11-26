@@ -1,0 +1,55 @@
+### Health check
+GET http://localhost:8000/health
+
+### 1) Unique finish time (several internal choices / duplicate chip reads)
+POST http://localhost:8000/verify
+Content-Type: application/json
+
+{
+  "runner_id": "runner-001",
+  "start_time_ms": 0,
+  "total_laps": 2,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 10000, 15000, 25000]
+}
+
+### 2) Multiple finish times: returns earliest and latest witness sequences
+POST http://localhost:8000/verify
+Content-Type: application/json
+
+{
+  "runner_id": "runner-002",
+  "start_time_ms": 0,
+  "total_laps": 2,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 15000, 25000, 30000]
+}
+
+### 3) Judge time fills a missed electronic reading
+POST http://localhost:8000/verify
+Content-Type: application/json
+
+{
+  "runner_id": "runner-003",
+  "start_time_ms": 0,
+  "total_laps": 3,
+  "lap_duration_interval_ms": [10000, 20000],
+  "readings_ms": [10000, 30000],
+  "manual_times": [{"lap": 2, "time_ms": 20000}]
+}
+
+### 4) No feasible sequence: pending review / 待核
+POST http://localhost:8000/verify
+Content-Type: application/json
+
+{
+  "runner_id": "runner-004",
+  "start_time_ms": 0,
+  "total_laps": 3,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 30000],
+  "manual_times": {"2": 25000}
+}

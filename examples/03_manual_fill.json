@@ -1,0 +1,10 @@
+{
+  "runner_id": "runner-003",
+  "start_time_ms": 0,
+  "total_laps": 3,
+  "lap_duration_interval_ms": [10000, 20000],
+  "readings_ms": [10000, 30000],
+  "manual_times": [
+    {"lap": 2, "time_ms": 20000}
+  ]
+}
