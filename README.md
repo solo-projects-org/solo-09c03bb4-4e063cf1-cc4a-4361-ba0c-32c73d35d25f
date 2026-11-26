@@ -161,6 +161,55 @@ curl -i -sS -X POST http://localhost:8000/verify \
 
 请求格式错误或超过 `3000` 条读数、`50` 圈时返回 HTTP `422`。
 
+### 5. 裁判更正一条实测：只重算受影响区段
+
+连续核对同一名 `runner_id` 时，只要以下五项一致，就复用进程内缓存的分段 DP 结果：
+
+- 起跑时刻 `start_time_ms`
+- 总圈数 `total_laps`
+- 单圈耗时闭区间 `[min_lap_ms, max_lap_ms]`
+- **去重并排序后**的芯片读数（请求里的顺序、重复条数不影响命中）
+- 跑者编号 `runner_id`
+
+区段边界为：起跑（第 `0` 圈）、每个裁判实测圈、末圈（第 `total_laps` 圈，若该圈也有实测则只算一个边界）。相邻边界 `(a, b]` 构成一个区段，起点固定为起跑时刻或 `manual[a]`，终点固定为 `manual[b]` 或末圈的自由读数层。每个区段独立跑同一份滑动窗口 DP，因此：
+
+- **改动**一条实测 `p`：只重算两端端点变化的 `(prev, p]` 与 `(p, next]`；
+- **新增**一条实测 `p`：原 `(a, b]` 被拆成 `(a, p]`、`(p, b]`，只重算这两个新区段；
+- **删除**一条实测 `p`：`(a, p]`、`(p, b]` 合并为 `(a, b]`，只重算合并后的区段；
+- 其他端点未变的区段直接共享同一份不可变结果。
+
+即使上一次因前段无解返回 `pending_review` / `待核`，所有后段在当次仍会被独立算出并缓存；更正前段后，端点未受影响的更远后段照样复用。回执（状态、完整序列总数 `feasible_sequence_count`、最早/最晚末圈 witness、`diagnostics.first_unreachable_lap` 等所有字段）由分段结果重新汇总，与用本次输入从头核对**逐字段一致**。
+
+进程只保留**最近一次完整核对**（包括一次完整的待核结论）的一组分段结果，新的成功核对会整体替换旧槽位。缓存实现见 `app/cache.py`：单槽 + `RLock`，分段对象发布后不再修改；请求在锁外按各自输入计算，发布是一次引用替换，所以并发请求不会互相串结果；只有在整份回执构建成功后才发布，计算/校验报错时旧分段结果原样保留。
+
+每个核对响应附带可观察复用情况的响应头（不改变 JSON 回执本体）：
+
+| 响应头 | 含义 |
+| --- | --- |
+| `X-Reconcile-Cache-Status` | `cold-full-recompute`（跑者/指纹不匹配的全量重算）或 `incremental` |
+| `X-Segments-Total` / `X-Segments-Reused` / `X-Segments-Recomputed` | 区段计数 |
+| `X-Reused-Segments` / `X-Recomputed-Segments` | 形如 `0-2,2-4` 的区段（`起边界圈-终边界圈`），无则为 `-` |
+| `X-Cache-Sequence` | 进程内第几次发布的分段结果 |
+
+另有：
+
+- `GET /cache/status`：查看当前唯一槽位的跑者、指纹、各区段边界/最早不可达圈与累计计数；
+- `POST /cache/reset`（及 `DELETE /cache`）：清空槽位，便于确定性演示。
+
+可直接试跑的“更正请求”成对放在：
+
+- `examples/06_correction_before.json`、`examples/07_correction_after.json`：把第 4 圈实测 `40 → 42`，响应头显示只重算 `2-4`、`4-6`，复用 `0-2`；
+- `examples/08_pending_before.json`、`examples/09_pending_after.json`：起先第 2 圈不可达报 `待核`，更正 `25 → 20` 后恢复可行，未改动的远段 `4-6`、`6-7` 被复用。
+
+一键演示（会先 reset，依次跑这四组并打印响应头与结论）：
+
+```bash
+./examples/try_correction.sh
+# 端口被占用时：BASE_URL=http://localhost:18080 ./examples/try_correction.sh
+```
+
+注意：分段缓存是**单进程内**状态。镜像的 Dockerfile/Compose 默认只启动一个 Uvicorn worker；若自行加 `--workers N`，每个 worker 各持一个槽位，同一跑者的连续请求需保持会话粘滞才能跨请求命中。
+
 ## 请求字段
 
 规范字段：
@@ -201,29 +250,33 @@ curl -i -sS -X POST http://localhost:8000/verify \
 
 ## 自测结果
 
-已执行：
+已执行（在具备 Python 3.11 + 依赖的环境中）：
 
 ```bash
-python3 -m unittest tests.test_reconcile
-PYTHONPATH=/tmp/pydeps python3 -m unittest tests.test_api
+python3 -m pytest -q
+# 或：
+python3 -m unittest tests.test_reconcile tests.test_api tests.test_incremental
 ```
 
 结果：
 
-- 核心算法：13 个测试全部通过；
-- FastAPI 接口：8 个测试全部通过；
-- 合计 21 个测试通过（未安装 FastAPI 依赖时，8 个接口测试自动跳过，13 个核心测试仍可运行）；
-- 覆盖：唯一末圈、多个末圈、裁判补录、全部裁判时刻、无解待核、严格递增、闭区间边界、乱序/重复读数、非法输入、中文别名、三个路由别名；
-- 300 组随机小样本与暴力枚举的末圈集合、路径数和 witness 合法性一致；
-- `3000` 读数 × `50` 圈最大形状性能用例通过，核心 DP 在本机远低于测试中的 2 秒宽松阈值；
-- 已实际启动本地 Uvicorn，并用 `examples/try_examples.sh` 试跑四个关键 curl 情形，响应符合预期。
+- 原有核心算法 13 个测试、FastAPI 接口 8 个测试全部通过；
+- 新增 `tests/test_incremental.py` 19 个测试全部通过；
+- 合计 **40 个测试全部通过**（未安装 FastAPI 依赖时，接口相关测试自动跳过，核心与缓存纯逻辑测试仍可运行）；
+- 覆盖：唯一末圈、多个末圈、裁判补录、全部裁判时刻、无解待核、严格递增、闭区间边界、乱序/重复读数、非法输入、中文别名、五个路由别名；
+- 增量专项覆盖：改动/新增/删除实测对应的精确重算区段、复用对象身份不变、末圈实测端点变化、读数乱序与重复仍按去重指纹命中、五项指纹变化与跑者变化触发全量、前段无解待核后更正并复用更远后段、单槽只留最近一次、语义校验错误与计算异常均保留旧分段、40 条随机编辑链上缓存回执与全新 `reconcile()` **逐字典相等**、两组多线程并发用例各按本次输入返回；
+- 另做离线对照：新分段引擎与重构前的单体 DP 在 **5000 组小随机 + 60 组最大形状随机**输入上回执逐字段一致；原有 300 组随机小样本继续与 `itertools.product` 暴力枚举一致；
+- `3000` 读数 × `50` 圈最大形状：冷算约数十毫秒；9 个实测圈均布时改动一条只重算两个 5 圈区段，实测约有数倍提升；实测圈很密（每圈一个）时，改动一条只重算两个端点固定的小区段，耗时为亚毫秒至数毫秒量级；
+- 已用运行时依赖（仅 `requirements.txt`）搭建干净环境，按 Dockerfile 的 `COPY app` + `uvicorn app.main:app` 方式实际启动并通过 `/health`、`/verify`；
+- 已实际启动本地 Uvicorn，跑通 `examples/try_examples.sh` 与 `examples/try_correction.sh`，并对运行中的服务发起 92 个真实 HTTP 并发/别名/报错保留校验，全部与全新计算一致。
 
-当前交付环境没有安装 Docker / Compose CLI（`docker` 不存在），因此 `docker compose up --build` 未在该沙箱内实际构建；已用 PyYAML 解析校验 Compose 文件语法，并在等价的 Python/Uvicorn 环境完成 HTTP 试跑。
+当前交付沙箱没有安装 Docker / Compose CLI 也没有可用 daemon（`docker` 不存在、无 `/var/run/docker.sock`、无免密 sudo），因此 `docker compose up --build` 未在该沙箱内实际构建；已用 PyYAML 解析校验 Compose 文件语法，并用与镜像相同的运行时依赖和 Uvicorn 启动命令完成等价 HTTP 试跑。代码与 `app/cache.py` 均在 `COPY app ./app` 范围内，无需改动 Dockerfile。
 
 ## 待补事项
 
-1. 在有 Docker 和 Docker Compose 的环境执行 `docker compose up --build`，确认镜像构建、健康检查和端口映射。
-2. 与计时裁判确认“多条读数”的业务口径：当前作为候选时刻；若需要先按毫秒间隔聚类、取首条/末条/均值作为过线时刻，需要补充聚类阈值和规则。
-3. 若入库系统需要鉴权、跑者存在性校验、幂等键或审计字段，应在本接口外或中间件中补充。
-4. 若业务要求返回同一极端末圈时刻下的全部路径，需要再约定数量上限或改以前驱 DAG/分页方式返回，避免指数级 JSON。
-5. 可按部署平台要求补充 HTTPS、限流、请求体大小限制和集中日志。
+1. 在有 Docker 和 Docker Compose 的环境执行 `docker compose up --build`，确认镜像构建、健康检查和端口映射；随后运行 `./examples/try_correction.sh`（或 `BASE_URL=http://localhost:18080`）查看区段复用响应头。
+2. 若部署改为多 Uvicorn worker / 多副本，需要将会话粘滞或把分段槽位放到共享存储（如 Redis），否则进程内单槽只能在同一 worker 内复用。
+3. 与计时裁判确认“多条读数”的业务口径：当前作为候选时刻；若需要先按毫秒间隔聚类、取首条/末条/均值作为过线时刻，需要补充聚类阈值和规则。
+4. 若入库系统需要鉴权、跑者存在性校验、幂等键或审计字段，应在本接口外或中间件中补充。
+5. 若业务要求返回同一极端末圈时刻下的全部路径，需要再约定数量上限或改以前驱 DAG/分页方式返回，避免指数级 JSON。
+6. 可按部署平台要求补充 HTTPS、限流、请求体大小限制和集中日志。
